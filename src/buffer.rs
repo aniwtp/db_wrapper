@@ -7,18 +7,29 @@
 //! Flushing is triggered manually, by the size threshold, or by a short TTL —
 //! there is no background maintenance loop.
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashbrown::HashMap;
 use shodh_redb::ttl_table::TtlTableDefinition;
-use shodh_redb::{Database, Key, TableDefinition, TableHandle, Value};
+use shodh_redb::{Database, Key, ReadableTable, TableDefinition, TableHandle, Value};
 
 use crate::DbError;
 use crate::db;
 use crate::group_commit::CommitPolicyCell;
+
+/// One page of raw rows (`key bytes`, `value bytes`) plus "more rows follow".
+pub(crate) type RawPage = (Vec<(Vec<u8>, Vec<u8>)>, bool);
+
+/// Replicated raw operation on one key: `Some(value)` = put, `None` = delete.
+pub(crate) type RawKvOp<'a> = (&'a [u8], Option<&'a [u8]>);
+
+fn unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
 
 // ---------------------------------------------------------------------------
 // FlushTarget — type-erased flush handler for a single table
@@ -26,12 +37,31 @@ use crate::group_commit::CommitPolicyCell;
 
 /// Knows how to flush a batch of raw (key_bytes, value_bytes) pairs
 /// into a specific redb table.  One instance per registered table.
-trait FlushTarget: Send + Sync {
+/// Also knows how to apply/scan/clear raw rows for replication.
+pub(crate) trait FlushTarget: Send + Sync {
     fn flush(
         &self,
         tx: &shodh_redb::WriteTransaction,
         entries: &HashMap<Vec<u8>, PendingValue>,
     ) -> Result<(), DbError>;
+
+    /// Apply replicated raw operations in order (TTL tables: value = `[u64 LE expiry ms][value]`).
+    fn apply_raw(
+        &self,
+        tx: &shodh_redb::WriteTransaction,
+        ops: &[RawKvOp<'_>],
+    ) -> Result<(), DbError>;
+
+    /// Drop all rows and recreate the empty table (replica resync).
+    fn clear(&self, tx: &shodh_redb::WriteTransaction) -> Result<(), DbError>;
+
+    /// Rows strictly after `after` in key order, stopping once `max_bytes` is reached.
+    fn scan_raw(
+        &self,
+        rtx: &shodh_redb::ReadTransaction,
+        after: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<RawPage, DbError>;
 }
 
 /// Pending entries of one table in ascending order of the table's key comparator.
@@ -64,6 +94,63 @@ impl<K: Key + 'static + Send + Sync, V: Value + 'static + Send + Sync> FlushTarg
         }
         Ok(())
     }
+
+    fn apply_raw(
+        &self,
+        tx: &shodh_redb::WriteTransaction,
+        ops: &[RawKvOp<'_>],
+    ) -> Result<(), DbError> {
+        let mut table = db!(tx.open_table(self.def))?;
+        for (k, v) in ops {
+            let key = K::from_bytes(k);
+            match v {
+                Some(v) => {
+                    db!(table.insert(key, V::from_bytes(v)))?;
+                }
+                None => {
+                    db!(table.remove(key))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn clear(&self, tx: &shodh_redb::WriteTransaction) -> Result<(), DbError> {
+        db!(tx.delete_table(self.def))?;
+        db!(tx.open_table(self.def))?;
+        Ok(())
+    }
+
+    fn scan_raw(
+        &self,
+        rtx: &shodh_redb::ReadTransaction,
+        after: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<RawPage, DbError> {
+        let table = db!(rtx.open_table(self.def))?;
+        let mut range = match after {
+            Some(a) => db!(table.range::<K::SelfType<'_>>((
+                Bound::Excluded(K::from_bytes(a)),
+                Bound::Unbounded
+            )))?,
+            None => db!(table.iter())?,
+        };
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        loop {
+            if bytes >= max_bytes {
+                return Ok((out, range.next().is_some()));
+            }
+            let Some(item) = range.next() else {
+                return Ok((out, false));
+            };
+            let (k, v) = db!(item)?;
+            let k = K::as_bytes(&k.value()).as_ref().to_vec();
+            let v = V::as_bytes(&v.value()).as_ref().to_vec();
+            bytes += k.len() + v.len();
+            out.push((k, v));
+        }
+    }
 }
 
 /// Concrete impl for a TTL table.
@@ -95,6 +182,80 @@ impl<K: Key + 'static + Send + Sync, V: Value + 'static + Send + Sync> FlushTarg
             db!(table.insert_with_ttl(k, v, ttl))?;
         }
         Ok(())
+    }
+
+    fn apply_raw(
+        &self,
+        tx: &shodh_redb::WriteTransaction,
+        ops: &[RawKvOp<'_>],
+    ) -> Result<(), DbError> {
+        let mut table = db!(tx.open_ttl_table(self.def))?;
+        let now = unix_ms();
+        for (k, v) in ops {
+            let key = K::from_bytes(k);
+            let Some(raw) = v else {
+                db!(table.remove(key))?;
+                continue;
+            };
+            let Some((head, body)) = raw.split_first_chunk::<8>() else {
+                return Err(DbError::Replication(format!(
+                    "ttl table `{}`: value shorter than expiry header",
+                    self.def.name()
+                )));
+            };
+            let expires = u64::from_le_bytes(*head);
+            let val = V::from_bytes(body);
+            if expires == 0 {
+                db!(table.insert(key, val))?;
+            } else if expires <= now {
+                // Already expired on arrival: equivalent to absent.
+                db!(table.remove(key))?;
+            } else {
+                db!(table.insert_with_ttl(key, val, Duration::from_millis(expires - now)))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn clear(&self, tx: &shodh_redb::WriteTransaction) -> Result<(), DbError> {
+        db!(tx.delete_table(self.def))?;
+        db!(tx.open_ttl_table(self.def))?;
+        Ok(())
+    }
+
+    fn scan_raw(
+        &self,
+        rtx: &shodh_redb::ReadTransaction,
+        after: Option<&[u8]>,
+        max_bytes: usize,
+    ) -> Result<RawPage, DbError> {
+        let table = db!(rtx.open_ttl_table(self.def))?;
+        let mut range = match after {
+            Some(a) => db!(table.range::<K::SelfType<'_>>((
+                Bound::Excluded(K::from_bytes(a)),
+                Bound::Unbounded
+            )))?,
+            None => db!(table.iter())?,
+        };
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        loop {
+            if bytes >= max_bytes {
+                return Ok((out, range.next().is_some()));
+            }
+            let Some(item) = range.next() else {
+                return Ok((out, false));
+            };
+            let (k, v) = db!(item)?;
+            let k = K::as_bytes(&k.value()).as_ref().to_vec();
+            let val = v.value();
+            let inner = V::as_bytes(&val);
+            let mut raw = Vec::with_capacity(8 + inner.as_ref().len());
+            raw.extend_from_slice(&v.expires_at_ms().to_le_bytes());
+            raw.extend_from_slice(inner.as_ref());
+            bytes += k.len() + raw.len();
+            out.push((k, raw));
+        }
     }
 }
 
@@ -182,7 +343,7 @@ type OnFlushCallback = Arc<dyn Fn() -> Result<(), DbError> + Send + Sync>;
 /// Pending (key bytes → value bytes) pairs for a single table.
 type TableEntries = HashMap<Vec<u8>, PendingValue>;
 
-struct PendingValue {
+pub(crate) struct PendingValue {
     value_bytes: Vec<u8>,
     /// Moment the entry's TTL runs out (`write time + ttl`); `None` = the
     /// table's default TTL applies at flush time.
@@ -277,6 +438,16 @@ impl BufferStore {
         let name = def.name().to_owned();
         let target: Arc<dyn FlushTarget> = Arc::new(TtlTarget { def, default_ttl });
         self.targets.lock().insert(name, target);
+    }
+
+    /// Flush target (raw apply/scan/clear) of a registered table.
+    pub(crate) fn target(&self, name: &str) -> Option<Arc<dyn FlushTarget>> {
+        self.targets.lock().get(name).cloned()
+    }
+
+    /// Names of all registered tables.
+    pub(crate) fn table_names(&self) -> Vec<String> {
+        self.targets.lock().keys().cloned().collect()
     }
 
     /// Push a serialised key-value pair.  Auto-flushes if max_size is reached.

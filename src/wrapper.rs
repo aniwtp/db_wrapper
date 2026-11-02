@@ -75,9 +75,9 @@ where
 pub struct DBWrapper {
     pub db: Arc<Database>,
     /// Unified buffer for regular writes.
-    regular_buf: Arc<BufferStore>,
+    pub(crate) regular_buf: Arc<BufferStore>,
     /// Unified buffer for TTL writes.
-    ttl_buf: Arc<BufferStore>,
+    pub(crate) ttl_buf: Arc<BufferStore>,
     counters: Arc<CounterStore>,
     /// Registered schema migrations (shared with clones).
     pub(crate) migrations: Arc<Mutex<Vec<Arc<dyn crate::migrations::Migration>>>>,
@@ -130,7 +130,7 @@ impl DBWrapper {
         path: &str,
         policy: crate::group_commit::CommitPolicy,
     ) -> Result<Self, DbError> {
-        Self::open(path, policy, None)
+        Self::open(path, policy, None, None)
     }
 
     /// Like [`with_commit_policy`](Self::with_commit_policy) with an explicit
@@ -144,13 +144,29 @@ impl DBWrapper {
         policy: crate::group_commit::CommitPolicy,
         cache_bytes: usize,
     ) -> Result<Self, DbError> {
-        Self::open(path, policy, Some(cache_bytes))
+        Self::open(path, policy, Some(cache_bytes), None)
+    }
+
+    /// Open with change-data-capture enabled (replication primary).
+    ///
+    /// `retention_txns` = how many committed transactions the CDC log keeps for
+    /// followers to catch up from (older followers are resynced by snapshot).
+    /// CDC captures every committed write of the database, including direct
+    /// `begin_write()` transactions that bypass the buffers.
+    pub fn with_cdc(
+        path: &str,
+        policy: crate::group_commit::CommitPolicy,
+        cache_bytes: Option<usize>,
+        retention_txns: u64,
+    ) -> Result<Self, DbError> {
+        Self::open(path, policy, cache_bytes, Some(retention_txns))
     }
 
     fn open(
         path: &str,
         policy: crate::group_commit::CommitPolicy,
         cache_bytes: Option<usize>,
+        cdc_retention: Option<u64>,
     ) -> Result<Self, DbError> {
         log::debug!("DBWrapper::new opening database at {path} (policy={policy:?})");
 
@@ -160,6 +176,9 @@ impl DBWrapper {
             let mut builder = Database::builder();
             if let Some(bytes) = cache_bytes {
                 builder.set_cache_size(bytes);
+            }
+            if let Some(retention_max_txns) = cdc_retention {
+                builder.set_cdc(shodh_redb::CdcConfig { enabled: true, retention_max_txns });
             }
             Arc::new(db!(builder.create(path))?)
         };
@@ -184,6 +203,8 @@ impl DBWrapper {
         let policy_cell = crate::group_commit::CommitPolicyCell::new(policy);
         let regular_buf = Arc::new(BufferStore::new(BUFFER_MAX_ENTRIES, policy_cell.clone()));
         regular_buf.set_on_flush(on_flush.clone());
+        // `_schema` is part of the replicated state (followers must not run migrations).
+        regular_buf.register_regular(crate::migrations::SCHEMA_TABLE);
         let ttl_buf = Arc::new(BufferStore::new(BUFFER_MAX_ENTRIES, policy_cell));
         ttl_buf.set_on_flush(on_flush);
 

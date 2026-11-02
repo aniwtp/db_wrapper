@@ -30,4 +30,8 @@ pub enum DbError {
     /// Group-commit pipeline rejected the batch.
     #[error("group commit error: {0}")]
     GroupCommit(#[from] shodh_redb::GroupCommitError),
+
+    /// Replication layer error (unknown table in a replicated batch, bad state, CDC disabled).
+    #[error("replication: {0}")]
+    Replication(String),
 }

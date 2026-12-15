@@ -83,6 +83,8 @@ pub struct DBWrapper {
     pub(crate) migrations: Arc<Mutex<Vec<Arc<dyn crate::migrations::Migration>>>>,
     /// Serializes `run_migrations` across clones/threads.
     pub(crate) migrations_run_lock: Arc<Mutex<()>>,
+    /// Replication follower: only CDC apply (repl_apply/repl_restore) may write.
+    read_only: bool,
 }
 
 impl Clone for DBWrapper {
@@ -94,6 +96,7 @@ impl Clone for DBWrapper {
             counters: self.counters.clone(),
             migrations: self.migrations.clone(),
             migrations_run_lock: self.migrations_run_lock.clone(),
+            read_only: self.read_only,
         }
     }
 }
@@ -216,7 +219,20 @@ impl DBWrapper {
             counters,
             migrations: Arc::new(Mutex::new(Vec::new())),
             migrations_run_lock: Arc::new(Mutex::new(())),
+            read_only: false,
         })
+    }
+
+    /// Mark the database read-only: wrapper write methods return [`DbError::ReadOnly`].
+    /// Replication apply (`repl_apply`, `repl_restore`) still writes through its own transactions.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Register tables via a closure.  Call once at startup.
@@ -235,6 +251,9 @@ impl DBWrapper {
 
     /// Run a full compaction on the main database.
     pub fn compact(&self) -> Result<(), DbError> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
         log::debug!("starting database compaction");
         let handle = db!(self.db.start_compaction())?;
         let steps = db!(handle.run())?;
@@ -254,6 +273,9 @@ impl DBWrapper {
 
     /// Force-flush all dirty counters to redb immediately.
     pub fn flush_counters(&self) -> Result<usize, DbError> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
         self.counters.flush()
     }
 
@@ -268,6 +290,9 @@ impl DBWrapper {
     /// примонтированный диск на все бэкенды, у каждого свой подкаталог).
     /// Default `backups` — локальная разработка, старое поведение.
     pub fn backup(&self) -> Result<(), DbError> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
         // Pending buffered writes (and counters, flushed alongside) would
         // otherwise be missing from the snapshot.
         self.flush_buffers()?;
@@ -304,6 +329,8 @@ impl DBWrapper {
         // tables are detected with a read transaction: no commit, no fsync.
         // Failure is non-fatal: `open_table` inside a flush's write
         // transaction also creates the table.
+        // Регистрация таблиц на реплике тоже создаёт пустую схему (нужно для чтения);
+        // изменять данные можно только через repl_apply.
         if let Err(e) = ensure_table(&self.db, def) {
             log::error!("register_table `{}`: {e}", def.name());
         }
@@ -335,6 +362,9 @@ impl DBWrapper {
         K: Key + Send + 'static,
         V: Value + Send + 'static,
     {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
         self.regular_buf.push(
             def.name(),
             serialized_ref(&key).as_ref(),
@@ -357,6 +387,9 @@ impl DBWrapper {
         K: Key + Send + 'static,
         V: Value + Send + 'static,
     {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
         let force = ttl < Duration::from_secs(BUFFER_FLUSH_SECS);
         self.ttl_buf.push_with_ttl(
             def.name(),
@@ -435,6 +468,9 @@ impl DBWrapper {
         K: Key + Send + 'static,
         V: Value + Send + 'static,
     {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
         let key_bytes = serialize_value(&key);
 
         // Hold both buffers' flush locks for the whole remove cycle:
@@ -463,6 +499,9 @@ impl DBWrapper {
 
     /// Flush both regular and TTL buffers to disk.
     pub fn flush_buffers(&self) -> Result<(), DbError> {
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
         let r = self.regular_buf.flush(&self.db)?;
         let t = self.ttl_buf.flush(&self.db)?;
         if r + t > 0 {
@@ -505,6 +544,23 @@ mod tests {
         let db = DBWrapper::new(&data_path_s).expect("new");
         db.register_table(TEST_TABLE);
         (db, dir.to_str().unwrap().to_owned())
+    }
+
+    #[test]
+    fn read_only_rejects_all_wrapper_writes() {
+        let (db, _dir) = open_db();
+        let db = db.read_only();
+        assert!(db.is_read_only());
+        assert!(matches!(db.write(TEST_TABLE, 1u64, "x".to_string()), Err(DbError::ReadOnly)));
+        assert!(matches!(db.remove(TEST_TABLE, 1u64), Err(DbError::ReadOnly)));
+        assert!(matches!(db.flush_buffers(), Err(DbError::ReadOnly)));
+        assert!(matches!(db.flush_counters(), Err(DbError::ReadOnly)));
+        assert!(matches!(db.compact(), Err(DbError::ReadOnly)));
+        assert!(matches!(db.backup(), Err(DbError::ReadOnly)));
+        assert!(matches!(db.run_migrations(), Err(DbError::ReadOnly)));
+        // Reading and cloning still work.
+        assert!(db.get(TEST_TABLE, 1u64).unwrap().is_none());
+        assert!(db.clone().is_read_only());
     }
 
     #[test]

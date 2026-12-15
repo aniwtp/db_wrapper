@@ -34,4 +34,8 @@ pub enum DbError {
     /// Replication layer error (unknown table in a replicated batch, bad state, CDC disabled).
     #[error("replication: {0}")]
     Replication(String),
+
+    /// The database is opened read-only (replication follower): direct writes are forbidden.
+    #[error("database is read-only (replication follower)")]
+    ReadOnly,
 }

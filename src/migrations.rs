@@ -79,6 +79,9 @@ impl DBWrapper {
     /// guard): opening an older binary against a newer database is refused
     /// instead of silently corrupting it.
     pub fn run_migrations(&self) -> Result<usize, DbError> {
+        if self.is_read_only() {
+            return Err(DbError::ReadOnly);
+        }
         // One runner at a time (per DBWrapper instance tree): two racing
         // callers would otherwise both pick the same pending step.
         let _run_guard = self.migrations_run_lock.lock();

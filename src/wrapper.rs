@@ -499,8 +499,10 @@ impl DBWrapper {
 
     /// Flush both regular and TTL buffers to disk.
     pub fn flush_buffers(&self) -> Result<(), DbError> {
+        // На реплике буферы пусты (write/write_ttl/remove отклонены), а read-пути
+        // сервисов вызывают flush_buffers перед сканом — это безопасный no-op.
         if self.read_only {
-            return Err(DbError::ReadOnly);
+            return Ok(());
         }
         let r = self.regular_buf.flush(&self.db)?;
         let t = self.ttl_buf.flush(&self.db)?;
@@ -553,7 +555,7 @@ mod tests {
         assert!(db.is_read_only());
         assert!(matches!(db.write(TEST_TABLE, 1u64, "x".to_string()), Err(DbError::ReadOnly)));
         assert!(matches!(db.remove(TEST_TABLE, 1u64), Err(DbError::ReadOnly)));
-        assert!(matches!(db.flush_buffers(), Err(DbError::ReadOnly)));
+        assert!(db.flush_buffers().is_ok());
         assert!(matches!(db.flush_counters(), Err(DbError::ReadOnly)));
         assert!(matches!(db.compact(), Err(DbError::ReadOnly)));
         assert!(matches!(db.backup(), Err(DbError::ReadOnly)));
